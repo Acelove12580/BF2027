@@ -420,7 +420,7 @@ private fun HomeScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("重新检查 Root") },
-                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                                leadingIcon = { Icon(Icons.Default.Security, contentDescription = null) },
                                 onClick = {
                                     overflowMenuOpen = false
                                     onRequestRoot()
