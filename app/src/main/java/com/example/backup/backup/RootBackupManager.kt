@@ -330,7 +330,6 @@ class RootBackupManager(
         }
         val dataComponents = components - BackupComponent.APK
         if (dataComponents.isEmpty()) return BackupResult(null, null)
-        if (dataComponents.isEmpty()) return BackupResult(null, null)
 
         val errorLog = File(cacheDirectory, "preflight-${UUID.randomUUID()}.log")
         return try {
@@ -774,11 +773,11 @@ class RootBackupManager(
             val type = header[156].toInt().toChar()
             val size = readTarOctal(header, 124, 12)
             if (rawPath.isBlank() || rawPath.startsWith("/") || rawPath.contains("//") ||
-                rawPath.any { it == '\\u0000' || it.code < 0x20 }
+                rawPath.any { it.code < 0x20 }
             ) {
                 throw IOException("TAR 包含无效路径。")
             }
-            if (type != '\\u0000' && type != '0' && type != '5') {
+            if (type.code != 0 && type != '0' && type != '5') {
                 throw IOException("TAR 包含不允许的链接或特殊文件：$rawPath")
             }
             if (type == '5' && size != 0L) throw IOException("TAR 目录条目大小无效。")
@@ -857,7 +856,7 @@ class RootBackupManager(
         var foundDigit = false
         for (index in offset until offset + length) {
             val character = block[index].toInt().toChar()
-            if (character == '\\u0000' || character == ' ') {
+            if (character.code == 0 || character == ' ') {
                 if (foundDigit) break
                 continue
             }
