@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.BackupToolkit" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#087C83</item>
+        <item name="android:statusBarColor">#E8EEF0</item>
+        <item name="android:navigationBarColor">#F2F6F7</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
