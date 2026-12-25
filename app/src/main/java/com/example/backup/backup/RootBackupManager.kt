@@ -987,7 +987,7 @@ class RootBackupManager(
             start()
         }
 
-        try {
+        return try {
             if (!tarProcess.waitFor(TAR_BACKUP_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
                 tarProcess.destroyForcibly()
                 runCatching { tarProcess.inputStream.close() }
