@@ -6,6 +6,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 import com.github.luben.zstd.ZstdException
@@ -316,6 +317,54 @@ class RootBackupManager(
         }
     }
 
+    /**
+     * Validates every selected data archive before any destructive restore operation.
+     * A successful result means all selected archives are structurally safe to extract.
+     */
+    fun validateRestoreArchives(
+        record: BackupRecord,
+        components: Set<BackupComponent>
+    ): BackupResult {
+        if (!PACKAGE_NAME.matches(record.packageName) || components.isEmpty()) {
+            return BackupResult(null, "备份文件无效。")
+        }
+        val dataComponents = components - BackupComponent.APK
+        if (dataComponents.isEmpty()) return BackupResult(null, null)
+
+        val errorLog = File(cacheDirectory, "preflight-${UUID.randomUUID()}.log")
+        return try {
+            dataComponents.sortedBy { it.ordinal }.forEach { component ->
+                val archivePath = record.components[component]
+                    ?: throw IOException("缺少 ${component.label} 备份文件。")
+                val expectedDirectory = "$backupDirectory/${record.packageName}"
+                val expectedName = Regex("[0-9]+-${Regex.escape(component.label)}\\.tar\\.zst")
+                if (File(archivePath).parent != expectedDirectory ||
+                    !expectedName.matches(File(archivePath).name)
+                ) {
+                    throw IOException("${component.label} 备份路径无效。")
+                }
+                runRootCommand(
+                    "test -f ${shellQuote(archivePath)} && test ! -L ${shellQuote(archivePath)}",
+                    errorLog,
+                    mountMaster = true
+                )
+                validateTarZstdArchive(archivePath, record.packageName, errorLog, mountMaster = true)
+            }
+            BackupResult(null, null)
+        } catch (exception: IOException) {
+            BackupResult(null, exception.localizedMessage ?: "备份预检失败。")
+        } catch (exception: ZstdException) {
+            BackupResult(null, "备份文件无法解压：${exception.localizedMessage ?: "Zstandard 格式错误"}")
+        } catch (exception: InterruptedException) {
+            Thread.currentThread().interrupt()
+            BackupResult(null, "备份预检已取消。")
+        } catch (exception: SecurityException) {
+            BackupResult(null, "系统阻止了备份预检：${exception.localizedMessage ?: "权限不足"}")
+        } finally {
+            errorLog.delete()
+        }
+    }
+
     fun restore(
         applicationInfo: ApplicationInfo,
         record: BackupRecord,
@@ -325,6 +374,11 @@ class RootBackupManager(
         if (!PACKAGE_NAME.matches(packageName) || record.packageName != packageName || components.isEmpty()) {
             return BackupResult(null, "备份文件无效。")
         }
+
+        val selectedDataComponents = components - BackupComponent.APK
+        // Preflight all selected data archives before APK installation, force-stop, or data deletion.
+        val preflightResult = validateRestoreArchives(record, selectedDataComponents)
+        if (preflightResult.error != null) return preflightResult
 
         val backupVersionCode = record.versionCode
             ?: return BackupResult(null, "备份缺少版本号信息，无法校验，请重新备份。")
@@ -336,20 +390,15 @@ class RootBackupManager(
         }
 
         val warnings = mutableListOf<String>()
-        val selectedDataComponents = components - BackupComponent.APK
         val restoreApkRequested = BackupComponent.APK in components
 
-        // APK 还原策略：
-        // - 备份版本 < 已安装版本：跳过 APK（防降级），继续还原数据
-        // - 备份版本 == 已安装版本：跳过 APK，继续还原数据
-        // - 备份版本 > 已安装版本：执行 APK 升级
-        if (restoreApkRequested && selectedDataComponents.isEmpty()) {
+        if (selectedDataComponents.isEmpty()) {
+            if (!restoreApkRequested) return BackupResult(null, "没有选择可还原的组件。")
             if (installedVersionCode != null && backupVersionCode < installedVersionCode) {
                 return BackupResult(
                     record.components[BackupComponent.APK],
                     null,
-                    "备份版本（${record.versionName ?: backupVersionCode.toString()}，versionCode=$backupVersionCode）" +
-                        "低于已安装版本（versionCode=$installedVersionCode），已跳过 APK 安装以防降级。"
+                    "备份版本（${record.versionName ?: backupVersionCode.toString()}，versionCode=$backupVersionCode）低于已安装版本（versionCode=$installedVersionCode），已跳过 APK 安装以防降级。"
                 )
             }
             if (installedVersionCode != null && backupVersionCode == installedVersionCode) {
@@ -362,32 +411,20 @@ class RootBackupManager(
             return installFromBackupInternal(record)
         }
 
-        if (selectedDataComponents.isEmpty()) {
-            val apkBackup = record.components[BackupComponent.APK]
-                ?: return BackupResult(null, "未找到 APK 备份。")
-            return BackupResult(apkBackup, null)
-        }
-
         if (installedVersionCode == null) {
-            warnings += "无法读取已安装版本号，已跳过安装，继续还原数据"
+            warnings += "无法读取已安装版本号，继续还原数据"
         } else if (backupVersionCode < installedVersionCode) {
-            warnings += "备份版本低于已安装版本（versionCode=$backupVersionCode < $installedVersionCode），已跳过安装，继续还原数据"
-        } else if (backupVersionCode == installedVersionCode) {
-        } else if (restoreApkRequested) {
+            warnings += "备份版本低于已安装版本（versionCode=$backupVersionCode < $installedVersionCode），已跳过 APK 安装，继续还原数据"
+        } else if (backupVersionCode > installedVersionCode && restoreApkRequested) {
             val installResult = installFromBackupInternal(record)
-            if (installResult.error != null) {
-                return installResult
-            }
+            if (installResult.error != null) return installResult
             installResult.warning?.let { warnings += it }
         }
 
         val errorLog = File(cacheDirectory, "restore-${UUID.randomUUID()}.log")
         return try {
-            try {
-                runRootCommand("am force-stop ${shellQuote(packageName)}", errorLog)
-            } catch (_: IOException) {
-                // force-stop 失败不阻塞还原
-            }
+            // A failed force-stop must abort before touching application data.
+            runRootCommand("am force-stop ${shellQuote(packageName)}", errorLog)
             val componentErrors = mutableListOf<String>()
             selectedDataComponents.sortedBy { it.ordinal }.forEach { component ->
                 try {
@@ -396,33 +433,35 @@ class RootBackupManager(
                     val layout = componentLayout(applicationInfo, component)
                     val entries = layout.currentEntries.keys.toList()
                     val targets = layout.currentEntries.values.toList()
-                    // Keep the app-data directory inode so Android's fscrypt policy remains intact.
+
+                    // Keep the data directory inode (fscrypt policy) but remove its contents.
                     val clearContentsCommand = targets.joinToString("; ") { target ->
                         val quotedTarget = shellQuote(target)
-                        "if [ -d $quotedTarget ]; then " +
+                        "if [ -L $quotedTarget ]; then echo 'Refusing symlink data directory' >&2; exit 1; " +
+                            "elif [ -d $quotedTarget ]; then " +
                             "for entry in $quotedTarget/* $quotedTarget/.[!.]* $quotedTarget/..?*; do " +
-                            "[ -e \"${'$'}entry\" ] || [ -L \"${'$'}entry\" ] || continue; " +
-                            "rm -rf \"${'$'}entry\"; done; " +
+                            "[ -e \"\$entry\" ] || [ -L \"\$entry\" ] || continue; " +
+                            "rm -rf \"\$entry\"; done; " +
                             "else mkdir -p $quotedTarget; fi"
                     }
                     if (clearContentsCommand.isNotEmpty()) {
-                        runRootCommand(clearContentsCommand, errorLog, layout.isAppData)
+                        runRootCommand("set -e; $clearContentsCommand", errorLog, layout.isAppData)
                     }
-                    val extractCommand = "tar -xpf - -C ${shellQuote(layout.extractionRoot)} " +
+
+                    val extractCommand = "set -e; tar -xpf - -C ${shellQuote(layout.extractionRoot)} " +
                         entries.joinToString(" ") { shellQuote(it) }
                     pipeArchiveToTar(archivePath, extractCommand, errorLog, layout.isAppData)
+
                     val appUid = applicationInfo.uid
                     val restoreCommands = targets.joinToString("; ") { target ->
-                        "if [ -d ${shellQuote(target)} ]; then " +
+                        "if [ -L ${shellQuote(target)} ] || [ ! -d ${shellQuote(target)} ]; then " +
+                            "echo ${shellQuote("Restored data directory missing or unsafe: $target")} >&2; exit 1; fi; " +
                             "chown -R ${shellQuote("$appUid:$appUid")} ${shellQuote(target)} && " +
-                            "chmod 0700 ${shellQuote(target)} && restorecon -RF ${shellQuote(target)}; " +
-                            "else echo ${shellQuote("Restored data directory missing: $target")} >&2; exit 1; fi"
+                            "chmod 0700 ${shellQuote(target)} && restorecon -RF ${shellQuote(target)}"
                     }
                     runRootCommand("set -e; $restoreCommands", errorLog, layout.isAppData)
                 } catch (exception: IOException) {
-                    if (Thread.currentThread().isInterrupted) {
-                        throw exception
-                    }
+                    if (Thread.currentThread().isInterrupted) throw exception
                     componentErrors += "${component.label}: ${exception.localizedMessage ?: "还原失败"}"
                 } catch (exception: ZstdException) {
                     componentErrors += "${component.label}: 备份文件无法解压：${exception.localizedMessage ?: "格式错误"}"
@@ -430,18 +469,13 @@ class RootBackupManager(
                     componentErrors += "${component.label}: 系统阻止了还原：${exception.localizedMessage ?: "权限不足"}"
                 }
             }
+
             if (componentErrors.isNotEmpty()) {
-                if (warnings.isNotEmpty()) {
-                    componentErrors.add(0, "部分组件还原失败")
-                }
-                return BackupResult(
-                    selectedDataComponents.firstNotNullOfOrNull { record.components[it] },
-                    null,
-                    componentErrors.joinToString("；")
-                )
+                if (warnings.isNotEmpty()) componentErrors.add(0, "部分组件还原失败")
+                return BackupResult(null, componentErrors.joinToString("；"))
             }
-            val restoredPath = selectedDataComponents
-                .firstNotNullOfOrNull { record.components[it] }
+
+            val restoredPath = selectedDataComponents.firstNotNullOfOrNull { record.components[it] }
                 ?: record.components[BackupComponent.APK]
             BackupResult(
                 restoredPath,
@@ -655,6 +689,197 @@ class RootBackupManager(
             BackupComponent.USER_DE -> 1
             BackupComponent.DATA -> 2
         }
+
+    /**
+     * Streams the archive through Zstandard and validates the complete TAR before extraction.
+     * Only regular files and directories beneath the expected package directory are accepted.
+     * Links, devices, FIFOs, PAX/GNU extension records and path traversal are rejected.
+     */
+    private fun validateTarZstdArchive(
+        archivePath: String,
+        packageName: String,
+        errorLog: File,
+        mountMaster: Boolean
+    ) {
+        val process = rootProcessBuilder("cat ${shellQuote(archivePath)}", errorLog, mountMaster).start()
+        try {
+            ZstdInputStream(BufferedInputStream(process.inputStream)).use { input ->
+                validateTarStream(input, packageName)
+            }
+            if (!process.waitFor(COPY_TIMEOUT_SECONDS, TimeUnit.MINUTES)) {
+                process.destroyForcibly()
+                throw IOException("备份预检超时。")
+            }
+            if (process.exitValue() != 0) {
+                throw IOException("读取备份文件失败：${readError(errorLog)}")
+            }
+        } catch (exception: InterruptedException) {
+            process.destroyForcibly()
+            throw exception
+        } catch (exception: IOException) {
+            process.destroyForcibly()
+            throw exception
+        } catch (exception: ZstdException) {
+            process.destroyForcibly()
+            throw exception
+        }
+    }
+
+    private fun validateTarStream(input: java.io.InputStream, packageName: String) {
+        val header = ByteArray(TAR_BLOCK_SIZE)
+        val seenPaths = mutableSetOf<String>()
+        val regularFiles = mutableSetOf<String>()
+        val directories = mutableSetOf<String>()
+        var entryCount = 0
+        var packageRootSeen = false
+
+        while (true) {
+            if (!readTarBlock(input, header)) {
+                throw IOException("TAR 归档缺少结束标记。")
+            }
+            if (isZeroTarBlock(header)) {
+                val secondEndBlock = ByteArray(TAR_BLOCK_SIZE)
+                if (!readTarBlock(input, secondEndBlock) || !isZeroTarBlock(secondEndBlock)) {
+                    throw IOException("TAR 归档结束标记无效。")
+                }
+                val trailing = ByteArray(TAR_BLOCK_SIZE)
+                while (true) {
+                    val count = input.read(trailing)
+                    if (count < 0) break
+                    for (index in 0 until count) {
+                        if (trailing[index].toInt() != 0) {
+                            throw IOException("TAR 结束标记后存在额外数据。")
+                        }
+                    }
+                }
+                break
+            }
+
+            entryCount++
+            if (entryCount > MAX_TAR_ENTRIES) throw IOException("TAR 文件数量超出安全限制。")
+
+            val storedChecksum = readTarOctal(header, 148, 8)
+            var calculatedChecksum = 0L
+            for (index in header.indices) {
+                calculatedChecksum += if (index in 148..155) 32 else (header[index].toInt() and 0xff)
+            }
+            if (storedChecksum != calculatedChecksum) {
+                throw IOException("TAR 文件头校验失败。")
+            }
+
+            val name = readTarString(header, 0, 100)
+            val prefix = readTarString(header, 345, 155)
+            val rawPath = if (prefix.isNotEmpty()) "$prefix/$name" else name
+            val type = header[156].toInt().toChar()
+            val size = readTarOctal(header, 124, 12)
+            if (rawPath.isBlank() || rawPath.startsWith("/") || rawPath.contains("//") ||
+                rawPath.any { it == '\\u0000' || it.code < 0x20 }
+            ) {
+                throw IOException("TAR 包含无效路径。")
+            }
+            if (type != '\\u0000' && type != '0' && type != '5') {
+                throw IOException("TAR 包含不允许的链接或特殊文件：$rawPath")
+            }
+            if (type == '5' && size != 0L) throw IOException("TAR 目录条目大小无效。")
+
+            val normalizedPath = if (type == '5') rawPath.removeSuffix("/") else rawPath
+            val segments = normalizedPath.split('/')
+            if (segments.any { it.isEmpty() || it == "." || it == ".." } ||
+                segments.firstOrNull() != packageName
+            ) {
+                throw IOException("TAR 路径超出应用数据目录：$rawPath")
+            }
+            if (!seenPaths.add(normalizedPath)) {
+                throw IOException("TAR 包含重复路径：$normalizedPath")
+            }
+
+            val ancestors = segments.indices.dropLast(1).map { segments.take(it + 1).joinToString("/") }
+            if (ancestors.any { it in regularFiles }) {
+                throw IOException("TAR 文件路径与普通文件冲突：$normalizedPath")
+            }
+
+            when (type) {
+                '5' -> {
+                    if (normalizedPath in regularFiles) throw IOException("TAR 目录与文件冲突：$normalizedPath")
+                    directories += normalizedPath
+                    if (normalizedPath == packageName) packageRootSeen = true
+                    if (regularFiles.any { it.startsWith("$normalizedPath/") }) {
+                        throw IOException("TAR 目录与文件路径冲突：$normalizedPath")
+                    }
+                }
+                else -> {
+                    if (directories.any { it.startsWith("$normalizedPath/") }) {
+                        throw IOException("TAR 普通文件与目录路径冲突：$normalizedPath")
+                    }
+                    regularFiles += normalizedPath
+                }
+            }
+
+            skipTarBytes(input, size)
+            val padding = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE
+            skipTarBytes(input, padding)
+        }
+
+        if (!packageRootSeen || seenPaths.isEmpty()) {
+            throw IOException("TAR 缺少应用数据根目录。")
+        }
+    }
+
+    private fun readTarBlock(input: java.io.InputStream, block: ByteArray): Boolean {
+        var offset = 0
+        while (offset < block.size) {
+            val count = input.read(block, offset, block.size - offset)
+            if (count < 0) {
+                if (offset == 0) return false
+                throw IOException("TAR 数据被截断。")
+            }
+            if (count == 0) continue
+            offset += count
+        }
+        return true
+    }
+
+    private fun isZeroTarBlock(block: ByteArray): Boolean = block.all { it.toInt() == 0 }
+
+    private fun readTarString(block: ByteArray, offset: Int, length: Int): String {
+        var end = offset
+        val limit = offset + length
+        while (end < limit && block[end].toInt() != 0) end++
+        return String(block, offset, end - offset, Charsets.UTF_8).trimEnd(' ')
+    }
+
+    private fun readTarOctal(block: ByteArray, offset: Int, length: Int): Long {
+        if ((block[offset].toInt() and 0x80) != 0) {
+            throw IOException("TAR 使用了不支持的数值编码。")
+        }
+        var value = 0L
+        var foundDigit = false
+        for (index in offset until offset + length) {
+            val character = block[index].toInt().toChar()
+            if (character == '\\u0000' || character == ' ') {
+                if (foundDigit) break
+                continue
+            }
+            if (character !in '0'..'7') throw IOException("TAR 数值字段无效。")
+            foundDigit = true
+            if (value > (Long.MAX_VALUE - (character.code - 48)) / 8L) {
+                throw IOException("TAR 文件大小超出范围。")
+            }
+            value = value * 8L + (character.code - 48)
+        }
+        return value
+    }
+
+    private fun skipTarBytes(input: java.io.InputStream, byteCount: Long) {
+        var remaining = byteCount
+        val buffer = ByteArray(8192)
+        while (remaining > 0L) {
+            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (count < 0) throw IOException("TAR 数据被截断。")
+            if (count == 0) continue
+            remaining -= count.toLong()
+        }
+    }
 
     private fun pipeArchiveToTar(
         archivePath: String,
@@ -1069,6 +1294,8 @@ class RootBackupManager(
         private const val COPY_TIMEOUT_SECONDS = 10L
         private const val NO_ARCHIVE_SOURCES_EXIT_CODE = 73
         private const val DEFAULT_COMPRESSION_LEVEL = 5
+        private const val TAR_BLOCK_SIZE = 512
+        private const val MAX_TAR_ENTRIES = 1_000_000
         private val PACKAGE_NAME = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
         private val APK_ENTRY_NAME = Regex("[A-Za-z0-9._+\\-]+\\.apk", RegexOption.IGNORE_CASE)
         private val COMPONENT_BACKUP_FILE_NAME = Regex("([0-9]+)-(apk|data|user_de)\\.tar\\.zst")
