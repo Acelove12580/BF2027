@@ -6,7 +6,6 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 import com.github.luben.zstd.ZstdException
@@ -845,7 +844,7 @@ class RootBackupManager(
         var end = offset
         val limit = offset + length
         while (end < limit && block[end].toInt() != 0) end++
-        return String(block, offset, end - offset, Charsets.UTF_8).trimEnd(' ')
+        return String(block, offset, end - offset, Charsets.UTF_8)
     }
 
     private fun readTarOctal(block: ByteArray, offset: Int, length: Int): Long {
