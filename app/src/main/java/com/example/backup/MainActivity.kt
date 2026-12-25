@@ -164,42 +164,46 @@ class MainActivity : ComponentActivity() {
                                 if (preflightResult.error != null) {
                                     preflightResult
                                 } else {
-                                    val installResult = backupManager.installFromBackup(record, forceInstall = true)
+                                    val installResult = backupManager.installFromBackup(
+                                        record,
+                                        forceInstall = true
+                                    )
                                     if (installResult.error != null || installResult.filePath == null) {
                                         installResult
                                     } else {
-                                    var newInfo: ApplicationInfo? = null
-                                    repeat(6) {
-                                        newInfo = try {
-                                            packageManager.getApplicationInfo(app.packageName, 0)
-                                        } catch (_: PackageManager.NameNotFoundException) {
-                                            null
+                                        var newInfo: ApplicationInfo? = null
+                                        for (attempt in 0 until 6) {
+                                            newInfo = try {
+                                                packageManager.getApplicationInfo(app.packageName, 0)
+                                            } catch (_: PackageManager.NameNotFoundException) {
+                                                null
+                                            }
+                                            if (newInfo != null) break
+                                            try {
+                                                Thread.sleep(300)
+                                            } catch (_: InterruptedException) {
+                                                Thread.currentThread().interrupt()
+                                                break
+                                            }
                                         }
-                                        if (newInfo != null) return@repeat
-                                        try {
-                                            Thread.sleep(300)
-                                        } catch (_: InterruptedException) {
-                                            Thread.currentThread().interrupt()
-                                        }
-                                    }
-                                    val dataComponents = components - BackupComponent.APK
-                                    if (newInfo == null) {
-                                        BackupResult(null, "APK 已安装，但系统未找到 ${app.packageName}。")
-                                    } else if (dataComponents.isEmpty()) {
-                                        installResult
-                                    } else {
-                                        val restoreResult = backupManager.restore(newInfo!!, record, dataComponents)
-                                        if (restoreResult.error == null) {
-                                            val warning = listOfNotNull(
-                                                installResult.warning,
-                                                restoreResult.warning
-                                            ).takeIf { it.isNotEmpty() }?.joinToString("；")
-                                            BackupResult(restoreResult.filePath, null, warning)
+                                        val dataComponents = components - BackupComponent.APK
+                                        if (newInfo == null) {
+                                            BackupResult(null, "APK 已安装，但系统未找到 ${app.packageName}。")
+                                        } else if (dataComponents.isEmpty()) {
+                                            installResult
                                         } else {
-                                            restoreResult
+                                            val restoreResult = backupManager.restore(newInfo!!, record, dataComponents)
+                                            if (restoreResult.error == null) {
+                                                val warning = listOfNotNull(
+                                                    installResult.warning,
+                                                    restoreResult.warning
+                                                ).takeIf { it.isNotEmpty() }?.joinToString("；")
+                                                BackupResult(restoreResult.filePath, null, warning)
+                                            } else {
+                                                restoreResult
+                                            }
                                         }
                                     }
-                                }
                                 }
                             }
                             result.error?.let { Log.e("BackupToolkit", it) }
