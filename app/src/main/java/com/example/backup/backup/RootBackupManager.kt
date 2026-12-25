@@ -325,10 +325,11 @@ class RootBackupManager(
         record: BackupRecord,
         components: Set<BackupComponent>
     ): BackupResult {
-        if (!PACKAGE_NAME.matches(record.packageName) || components.isEmpty()) {
+        if (!PACKAGE_NAME.matches(record.packageName)) {
             return BackupResult(null, "备份文件无效。")
         }
         val dataComponents = components - BackupComponent.APK
+        if (dataComponents.isEmpty()) return BackupResult(null, null)
         if (dataComponents.isEmpty()) return BackupResult(null, null)
 
         val errorLog = File(cacheDirectory, "preflight-${UUID.randomUUID()}.log")
