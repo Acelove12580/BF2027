@@ -792,7 +792,7 @@ class RootBackupManager(
                 throw IOException("TAR 包含重复路径：$normalizedPath")
             }
 
-            val ancestors = segments.indices.dropLast(1).map { segments.take(it + 1).joinToString("/") }
+            val ancestors = (1 until segments.size).map { depth -> segments.take(depth).joinToString("/") }
             if (ancestors.any { it in regularFiles }) {
                 throw IOException("TAR 文件路径与普通文件冲突：$normalizedPath")
             }
