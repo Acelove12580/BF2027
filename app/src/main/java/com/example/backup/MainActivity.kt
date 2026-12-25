@@ -156,10 +156,18 @@ class MainActivity : ComponentActivity() {
                             val result = if (installedInfo != null) {
                                 backupManager.restore(installedInfo, record, components)
                             } else {
-                                val installResult = backupManager.installFromBackup(record, forceInstall = true)
-                                if (installResult.error != null || installResult.filePath == null) {
-                                    installResult
+                                // Validate all selected data archives before installing the APK.
+                                val preflightResult = backupManager.validateRestoreArchives(
+                                    record,
+                                    components - BackupComponent.APK
+                                )
+                                if (preflightResult.error != null) {
+                                    preflightResult
                                 } else {
+                                    val installResult = backupManager.installFromBackup(record, forceInstall = true)
+                                    if (installResult.error != null || installResult.filePath == null) {
+                                        installResult
+                                    } else {
                                     var newInfo: ApplicationInfo? = null
                                     repeat(6) {
                                         newInfo = try {
@@ -191,6 +199,7 @@ class MainActivity : ComponentActivity() {
                                             restoreResult
                                         }
                                     }
+                                }
                                 }
                             }
                             result.error?.let { Log.e("BackupToolkit", it) }
