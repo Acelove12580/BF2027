@@ -466,7 +466,7 @@ private fun HomeScreen(
                 }
             }
             when {
-                isLoadingApps -> item {
+                isLoadingApps && installedApps.isEmpty() -> item {
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
                         contentAlignment = Alignment.Center
