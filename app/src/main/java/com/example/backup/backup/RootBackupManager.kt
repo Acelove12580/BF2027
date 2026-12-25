@@ -7,6 +7,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.UUID
 import com.github.luben.zstd.ZstdException
 import com.github.luben.zstd.ZstdInputStream
@@ -967,27 +968,83 @@ class RootBackupManager(
             )
         }
         val tarProcess = rootProcessBuilder(tarCommand, errorLog, mountMaster).start()
-        return try {
-            tarProcess.inputStream.use { input ->
-                ZstdOutputStream(
-                    BufferedOutputStream(FileOutputStream(outputFile)),
-                    DEFAULT_COMPRESSION_LEVEL
-                ).use { output ->
-                    input.copyTo(output)
+        val copyFailure = AtomicReference<Exception?>(null)
+        val outputThread = Thread({
+            try {
+                tarProcess.inputStream.use { input ->
+                    ZstdOutputStream(
+                        BufferedOutputStream(FileOutputStream(outputFile)),
+                        DEFAULT_COMPRESSION_LEVEL
+                    ).use { output ->
+                        input.copyTo(output)
+                    }
                 }
+            } catch (exception: Exception) {
+                copyFailure.set(exception)
             }
-            val exitCode = tarProcess.waitFor()
-            when (exitCode) {
+        }, "bf2027-tar-backup-output").apply {
+            isDaemon = true
+            start()
+        }
+
+        return try {
+            if (!tarProcess.waitFor(TAR_BACKUP_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
+                tarProcess.destroyForcibly()
+                runCatching { tarProcess.inputStream.close() }
+                outputThread.interrupt()
+                outputThread.join(PROCESS_CLEANUP_TIMEOUT_MILLIS)
+                outputFile.delete()
+                throw IOException("TAR 备份进程超时（" + TAR_BACKUP_TIMEOUT_MINUTES + " 分钟），已终止。")
+            }
+
+            outputThread.join(OUTPUT_DRAIN_TIMEOUT_MILLIS)
+            if (outputThread.isAlive) {
+                tarProcess.destroyForcibly()
+                runCatching { tarProcess.inputStream.close() }
+                outputThread.interrupt()
+                outputThread.join(PROCESS_CLEANUP_TIMEOUT_MILLIS)
+                outputFile.delete()
+                throw IOException("TAR 备份输出读取超时，已终止归档。")
+            }
+
+            copyFailure.get()?.let { exception ->
+                outputFile.delete()
+                throw IOException(
+                    "TAR 数据压缩或写入失败：" + (exception.localizedMessage ?: "输出流异常"),
+                    exception
+                )
+            }
+
+            when (val exitCode = tarProcess.exitValue()) {
                 0 -> true
-                NO_ARCHIVE_SOURCES_EXIT_CODE -> false
-                else -> throw IOException(readError(errorLog))
+                NO_ARCHIVE_SOURCES_EXIT_CODE -> {
+                    outputFile.delete()
+                    false
+                }
+                else -> {
+                    outputFile.delete()
+                    val detail = readError(errorLog)
+                    throw IOException("TAR 备份进程异常退出（退出码 " + exitCode + "）：" + detail)
+                }
             }
         } catch (exception: InterruptedException) {
             tarProcess.destroyForcibly()
+            runCatching { tarProcess.inputStream.close() }
+            outputThread.interrupt()
+            runCatching { outputThread.join(PROCESS_CLEANUP_TIMEOUT_MILLIS) }
+            outputFile.delete()
             Thread.currentThread().interrupt()
             throw IOException("备份已取消。", exception)
         } catch (exception: IOException) {
-            tarProcess.destroyForcibly()
+            if (tarProcess.isAlive) {
+                tarProcess.destroyForcibly()
+            }
+            runCatching { tarProcess.inputStream.close() }
+            if (outputThread.isAlive) {
+                outputThread.interrupt()
+                runCatching { outputThread.join(PROCESS_CLEANUP_TIMEOUT_MILLIS) }
+            }
+            outputFile.delete()
             throw exception
         }
     }
@@ -1291,6 +1348,9 @@ class RootBackupManager(
         const val APP_BACKUP_SUBDIRECTORY = "AppBackup"
         private const val ROOT_CHECK_TIMEOUT_SECONDS = 15L
         private const val COPY_TIMEOUT_SECONDS = 10L
+        private const val TAR_BACKUP_TIMEOUT_MINUTES = 30L
+        private const val OUTPUT_DRAIN_TIMEOUT_MILLIS = 30_000L
+        private const val PROCESS_CLEANUP_TIMEOUT_MILLIS = 2_000L
         private const val NO_ARCHIVE_SOURCES_EXIT_CODE = 73
         private const val DEFAULT_COMPRESSION_LEVEL = 5
         private const val TAR_BLOCK_SIZE = 512
