@@ -364,6 +364,19 @@ private fun HomeScreen(
                     }) {
                         Icon(Icons.Default.Search, contentDescription = "搜索应用")
                     }
+                    IconButton(
+                        onClick = onRefreshApps,
+                        enabled = !isLoadingApps
+                    ) {
+                        if (isLoadingApps) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新应用列表")
+                        }
+                    }
                     Box {
                         IconButton(onClick = { sortMenuOpen = true }) {
                             Icon(Icons.Default.Sort, contentDescription = "排序")
@@ -403,14 +416,6 @@ private fun HomeScreen(
                                 onClick = {
                                     overflowMenuOpen = false
                                     onOpenDirectoryDialog()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("刷新应用列表") },
-                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
-                                onClick = {
-                                    overflowMenuOpen = false
-                                    onRefreshApps()
                                 }
                             )
                             DropdownMenuItem(
