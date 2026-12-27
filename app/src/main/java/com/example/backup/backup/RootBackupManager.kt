@@ -671,9 +671,11 @@ class RootBackupManager(
         if (directory.name != packageName || directory.parent.isNullOrBlank()) {
             throw IOException("应用数据目录与包名不匹配。")
         }
+        val parentDirectory = directory.parent
+            ?: throw IOException("应用数据目录的父目录无效。")
         return ComponentLayout(
             sources = listOf(ArchiveSource(dataDirectory, packageName)),
-            extractionRoot = directory.parent,
+            extractionRoot = parentDirectory,
             currentEntries = mapOf(packageName to dataDirectory),
             legacyEntries = legacyEntries,
             isAppData = true
