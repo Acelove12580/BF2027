@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    name: Build arm64-v8a APK
+    name: Build arm64-v8a Release APK
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -39,13 +39,65 @@ jobs:
           yes | "$SDKMANAGER" --licenses
           "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Build APK
-        run: ./gradlew --no-daemon assembleDebug
+      - name: Build Release APK
+        run: ./gradlew --no-daemon assembleRelease
 
-      - name: Upload APK artifact
+      - name: Sign and verify Release APK
+        if: github.event_name != 'pull_request'
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          for name in SIGNING_KEYSTORE_BASE64 SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD SIGNING_STORE_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          test -x "$ZIPALIGN"
+          test -x "$APKSIGNER"
+
+          KEYSTORE="$RUNNER_TEMP/bf2027-release.jks"
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+
+          mapfile -t APKS < <(find app/build/outputs/apk -type f -name '*.apk' ! -name '*-unsigned.apk')
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Release APK, found ${#APKS[@]}"
+            exit 1
+          fi
+
+          APK="${APKS[0]}"
+          ALIGNED_APK="$RUNNER_TEMP/bf2027-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/arm64-v8a/release/BF2027-arm64-v8a-release.apk"
+
+          "$ZIPALIGN" -f -p 4 "$APK" "$ALIGNED_APK"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --ks-pass env:SIGNING_STORE_PASSWORD \
+            --key-pass env:SIGNING_KEY_PASSWORD \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
+          rm -f "$KEYSTORE" "$ALIGNED_APK"
+
+      - name: Upload signed APK artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: backup
-          path: app/build/outputs/apk/**/*.apk
+          name: BF2027-arm64-v8a-release
+          path: app/build/outputs/apk/arm64-v8a/release/BF2027-arm64-v8a-release.apk
           if-no-files-found: error
           retention-days: 14
